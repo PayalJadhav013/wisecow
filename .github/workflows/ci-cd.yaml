@@ -1,0 +1,105 @@
+name: CI/CD
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: wisecow-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image: ${{ steps.meta.outputs.image }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Lint shell scripts
+        run: shellcheck wisecow.sh scripts/*.sh
+      - name: Set image name (GHCR needs lowercase)
+        id: meta
+        run: echo "image=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          push: true
+          tags: |
+            ${{ steps.meta.outputs.image }}:${{ github.sha }}
+            ${{ steps.meta.outputs.image }}:latest
+
+  deploy:
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    env:
+      IMAGE: ${{ needs.build.outputs.image }}:${{ github.sha }}
+      KUBECONFIG_DATA: ${{ secrets.KUBECONFIG }} # base64, optional
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Use the real cluster
+        if: env.KUBECONFIG_DATA != ''
+        run: |
+          mkdir -p ~/.kube
+          echo "$KUBECONFIG_DATA" | base64 -d > ~/.kube/config
+          chmod 600 ~/.kube/config
+
+      - name: Create a temporary kind cluster (no KUBECONFIG set)
+        if: env.KUBECONFIG_DATA == ''
+        uses: helm/kind-action@v1
+        with:
+          cluster_name: wisecow
+
+      - name: Load the image into kind
+        if: env.KUBECONFIG_DATA == ''
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker pull "$IMAGE"
+          kind load docker-image "$IMAGE" --name wisecow
+
+      - name: Create namespace and TLS secret (kept if already present)
+        run: |
+          kubectl apply -f k8s/namespace.yaml
+          if ! kubectl -n wisecow get secret wisecow-tls >/dev/null 2>&1; then
+            openssl req -x509 -newkey rsa:2048 -nodes -days 365 \
+              -keyout tls.key -out tls.crt -subj "/CN=wisecow.local" \
+              -addext "subjectAltName=DNS:wisecow.local,DNS:localhost,IP:127.0.0.1"
+            kubectl -n wisecow create secret tls wisecow-tls --cert=tls.crt --key=tls.key
+          fi
+
+      - name: Deploy
+        run: |
+          sed -i "s|image: wisecow:local.*|image: ${IMAGE}|" k8s/deployment.yaml
+          kubectl apply -f k8s/
+          kubectl -n wisecow rollout status deployment/wisecow --timeout=180s
+
+      - name: Smoke test over TLS
+        run: |
+          kubectl -n wisecow port-forward svc/wisecow 8443:443 >/dev/null &
+          sleep 3
+          kubectl -n wisecow get secret wisecow-tls -o jsonpath='{.data.tls\.crt}' | base64 -d > server.crt
+          python3 scripts/app_health_checker.py https://localhost:8443 --cacert server.crt
+
+      - name: Diagnostics on failure
+        if: failure()
+        run: |
+          kubectl -n wisecow get pods -o wide || true
+          kubectl -n wisecow describe pods || true
+          kubectl -n wisecow logs -l app=wisecow --all-containers --tail=50 || true

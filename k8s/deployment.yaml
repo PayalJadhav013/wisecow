@@ -1,0 +1,73 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: wisecow
+  namespace: wisecow
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: wisecow
+  template:
+    metadata:
+      labels:
+        app: wisecow
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: wisecow
+          image: wisecow:local # replaced by the CD job
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: SRVBIND
+              value: 127.0.0.1 # plain HTTP is reachable only inside the pod
+          securityContext:
+            runAsUser: 10001
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          livenessProbe:
+            exec:
+              command:
+                - bash
+                - -c
+                - 'exec 3<>/dev/tcp/127.0.0.1/4499; printf "GET / HTTP/1.0\r\n\r\n" >&3; head -n1 <&3 | grep -q 200'
+            periodSeconds: 20
+            timeoutSeconds: 5
+          resources:
+            requests: { cpu: 25m, memory: 32Mi }
+            limits: { cpu: 250m, memory: 128Mi }
+        - name: tls-proxy
+          image: nginxinc/nginx-unprivileged:1.30-alpine
+          ports:
+            - name: https
+              containerPort: 8443
+          securityContext:
+            runAsUser: 101
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          readinessProbe:
+            httpGet: { path: /, port: https, scheme: HTTPS }
+            periodSeconds: 10
+            timeoutSeconds: 5
+          resources:
+            requests: { cpu: 25m, memory: 32Mi }
+            limits: { cpu: 250m, memory: 128Mi }
+          volumeMounts:
+            - { name: nginx-conf, mountPath: /etc/nginx/conf.d, readOnly: true }
+            - { name: tls, mountPath: /etc/nginx/tls, readOnly: true }
+            - { name: tmp, mountPath: /tmp }
+      volumes:
+        - name: nginx-conf
+          configMap: { name: wisecow-nginx }
+        - name: tls
+          secret: { secretName: wisecow-tls }
+        - name: tmp
+          emptyDir: {}
